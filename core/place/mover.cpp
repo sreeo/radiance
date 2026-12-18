@@ -24,7 +24,10 @@ int FileTier::open(const std::string& path) {
     /* No RAD_DIO_ALLOW_BUFFERED: a silent buffered fallback would make the tier a page-cache pump
      * that is several times slower, evicts the container's own mapped pages and does not show in
      * a profile. A tier pointed at tmpfs gets an error instead. */
-    const int rc = f_.open(path.c_str(), RAD_DIO_READ);
+    const char* env_buf = std::getenv("RAD_FILE_TIER_BUFFERED");
+    const bool buffered = env_buf && env_buf[0] == '1';
+    if (buffered) RAD_INFO("file tier: RAD_FILE_TIER_BUFFERED=1, opening %s via Linux page cache (buffered)", path.c_str());
+    const int rc = f_.open(path.c_str(), RAD_DIO_READ | (buffered ? RAD_DIO_BUFFERED : 0));
     if (rc < 0)
         RAD_ERR("file tier: cannot open %s with O_DIRECT. The tier needs a filesystem that "
                 "supports it -- tmpfs and some overlay mounts do not.", path.c_str());
