@@ -1072,7 +1072,21 @@ int main(int argc, char** argv) {
             L.why = "no recipe rule matches it, and its checkpoint form is not one the engine "
                     "serves as it is: " + L.src.why;
         } else {
-            L.enc = L.src.enc;
+            if (L.src.pieces.size() == 1 && L.src.pieces[0]->lamq_rate > 0) {
+                /* Kept bit-exact as raw [codes | f16_scales] blob (Option A, plugin/lamq). */
+                const int64_t nb = L.src.pieces[0]->lamq_blob_bytes;
+                L.src.rank = 1;
+                L.src.shape[0] = nb;
+                for (int i = 1; i < RAD_MAX_RANK; ++i) L.src.shape[i] = 0;
+                L.src.rows = 1;
+                L.src.cols = nb;
+                L.enc = rad_enc_plain(RAD_U8);
+                L.src.enc = L.enc;
+                L.src.trivial = true;
+                L.src.imported = false;
+            } else {
+                L.enc = L.src.enc;
+            }
         }
         auto ins = logical.emplace(name, std::move(L)).first;
         *out = &ins->second;

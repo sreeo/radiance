@@ -375,6 +375,7 @@ add_subdirectory(arch)
 add_subdirectory(plugin/spechub)
 # glm: GLM-5.3-Flash's own fused kernels, ops only glm5next issues where a library declares them.
 add_subdirectory(plugin/glm)
+add_subdirectory(plugin/lamq)
 add_subdirectory(tools)
 if(RAD_BUILD_TESTS)
   enable_testing()

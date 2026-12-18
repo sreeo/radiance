@@ -103,6 +103,11 @@ struct SrcTensor {
     int                  pbits = 0;            /* 5 for int5-bitplane, 4 for z-lab's plain AWQ-packed int4; 0 otherwise */
     const SrcTensor*     aux[3] = { nullptr, nullptr, nullptr };
     std::vector<LoraPatch> loras;    /* deferred PEFT/ComfyUI LoRA patches applied on read */
+    /* LookAtMyQuant Row Trellis expert projection: mmapped [codes | f16_scales] blob. */
+    int                  lamq_rate = 0;          /* 1=rtr2, 2=rtr2p25, 3=rtr2p5, 4=rtr2p75, 5=rtr3 */
+    int64_t              lamq_row_words = 0;
+    int64_t              lamq_blob_bytes = 0;
+    const uint16_t*      lamq_codebook = nullptr;
 
     int64_t numel() const {
         int64_t n = 1;
@@ -352,6 +357,16 @@ private:
      * (`ming.rope`, `ming.drope`, `ming.dt`, `ming.temb`, `ming.tok_zero`, `ming.tok_spk`, and
      * CAM++ batch-norm/filterbank tables when campplus.onnx is present). */
     int ming3tts_tables();
+    int add_lamq_bundle(const std::string& path);
+    struct RawMmap {
+        void*  addr = nullptr;
+        size_t size = 0;
+        int    fd   = -1;
+        RawMmap() = default;
+        RawMmap(const RawMmap&) = delete;
+        RawMmap& operator=(const RawMmap&) = delete;
+        ~RawMmap();
+    };
 
     enum Kind { None, Gguf, SafeT } kind_ = None;
     std::string path_, dir_, tok_dir_, meta_dir_;
@@ -361,6 +376,7 @@ private:
     std::vector<std::unique_ptr<SafeTensorsFile>> lora_files_;
     std::vector<std::unique_ptr<TorchZipFile>>    torch_;
     std::vector<std::unique_ptr<OnnxFile>>        onnx_;
+    std::vector<std::unique_ptr<RawMmap>>         raw_mmaps_;
     std::vector<SrcTensor> tensors_;
     std::unordered_map<std::string, size_t> index_;
     std::unordered_map<std::string, size_t> index_shard_;   /* name -> shards_ position */

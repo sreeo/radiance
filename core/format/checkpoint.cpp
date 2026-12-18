@@ -6,6 +6,11 @@
 #include "../rad_internal.h"
 
 #include "util/json.h"
+#include "lamq_rht_consts.h"
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <filesystem>
@@ -2954,6 +2959,8 @@ int Checkpoint::open_safetensors(const std::string& path) {
         RAD_TRY(add_companions());
         RAD_TRY(add_torch_files());
         RAD_TRY(add_onnx_files());
+        if (path_exists(dir_ + "/lamq_bundle.json"))
+            RAD_TRY(add_lamq_bundle(dir_ + "/lamq_bundle.json"));
     }
     /* HYV3's FP8 release indexes its static per-layer K/V cache descales as scalar F32 tensors in
      * kv_cache_scales.safetensors. They are runtime attention parameters, not model weights; carry
@@ -3004,6 +3011,162 @@ int Checkpoint::open_safetensors(const std::string& path) {
 
 /* ModelOpt's GGUF-block layers: `X.weight` is U8 [.., blocks, block_bytes]; read it as the GGUF block
  * tensor of that type, logical [.., blocks * values per block]. */
+Checkpoint::RawMmap::~RawMmap() {
+    if (addr && addr != MAP_FAILED && size > 0) ::munmap(addr, size);
+    if (fd >= 0) ::close(fd);
+}
+
+static int lamq_parse_rate_str(const std::string& r) {
+    if (r == "rtr2")    return 1;
+    if (r == "rtr2p25") return 2;
+    if (r == "rtr2p5")  return 3;
+    if (r == "rtr2p75") return 4;
+    if (r == "rtr3")    return 5;
+    return 0;
+}
+
+int Checkpoint::add_lamq_bundle(const std::string& path) {
+    Json j;
+    std::string why;
+    RAD_TRY(read_checkpoint_json(path, &j, &why));
+    if (!j.is_object()) {
+        RAD_ERR("%s: expected JSON object", path.c_str());
+        return RAD_E_FORMAT;
+    }
+    auto map_file = [&](const std::string& fp, const void** out_ptr, int64_t* out_bytes) -> int {
+        auto mm = std::make_unique<RawMmap>();
+        mm->fd = ::open(fp.c_str(), O_RDONLY);
+        if (mm->fd < 0) {
+            RAD_ERR("lamq: cannot open %s: %s", fp.c_str(), std::strerror(errno));
+            return RAD_E_IO;
+        }
+        struct stat st{};
+        if (::fstat(mm->fd, &st) != 0 || st.st_size <= 0) {
+            RAD_ERR("lamq: stat failed for %s", fp.c_str());
+            return RAD_E_IO;
+        }
+        mm->size = (size_t)st.st_size;
+        mm->addr = ::mmap(nullptr, mm->size, PROT_READ, MAP_PRIVATE, mm->fd, 0);
+        if (mm->addr == MAP_FAILED) {
+            mm->addr = nullptr;
+            RAD_ERR("lamq: mmap failed for %s: %s", fp.c_str(), std::strerror(errno));
+            return RAD_E_IO;
+        }
+        *out_ptr = mm->addr;
+        *out_bytes = (int64_t)mm->size;
+        raw_mmaps_.push_back(std::move(mm));
+        return RAD_OK;
+    };
+
+    /* 1. Embedding binary (tok_embeddings.weight, BF16 [vocab, embd]) */
+    if (j.contains("embed_bin") && j["embed_bin"].is_string()) {
+        const void* ptr = nullptr;
+        int64_t sz = 0;
+        RAD_TRY(map_file(j["embed_bin"].get<std::string>(), &ptr, &sz));
+        int64_t vocab = 262144, dim = 3072;
+        if (j.contains("embed_shape") && j["embed_shape"].is_array() && j["embed_shape"].size() == 2) {
+            vocab = j["embed_shape"][0].get<int64_t>();
+            dim   = j["embed_shape"][1].get<int64_t>();
+        }
+        if (sz != vocab * dim * 2) {
+            RAD_ERR("lamq: embed_bin size %lld != %lld", (long long)sz, (long long)(vocab * dim * 2));
+            return RAD_E_SHAPE;
+        }
+        SrcTensor st;
+        st.name = "tok_embeddings.weight";
+        st.rad_dtype = RAD_BF16;
+        st.shape = { vocab, dim };
+        st.data = ptr;
+        st.bytes = sz;
+        index_[st.name] = tensors_.size();
+        tensors_.push_back(std::move(st));
+    }
+
+    const int64_t latent = j.contains("latent") ? j["latent"].get<int64_t>() : 768;
+    const int64_t hidden = j.contains("expert_hidden") ? j["expert_hidden"].get<int64_t>() : 4096;
+    const int64_t n_exp  = j.contains("n_experts") ? j["n_experts"].get<int64_t>() : 512;
+    meta_.set("lamq.format", "mistral5-nano-lamq-v1");
+    meta_.set("lamq.mx_activations", (j.contains("mx_activations") && j["mx_activations"].is_boolean() &&
+                                      !j["mx_activations"].get<bool>()) ? "0" : "1");
+
+    if (!j.contains("layers") || !j["layers"].is_object()) {
+        RAD_ERR("%s: missing layers object", path.c_str());
+        return RAD_E_FORMAT;
+    }
+    int64_t n_added = 0;
+    for (const auto& [lid, info] : j["layers"].items()) {
+        if (!info.is_object()) return RAD_E_FORMAT;
+        const std::string rate_s = info.at("rate").get<std::string>();
+        const int rate = lamq_parse_rate_str(rate_s);
+        if (rate <= 0) {
+            RAD_ERR("lamq: unknown rate %s for layer %s", rate_s.c_str(), lid.c_str());
+            return RAD_E_FORMAT;
+        }
+        const std::string file = info.at("file").get<std::string>();
+        const std::string pre  = info.at("prefix").get<std::string>();
+        const int64_t rec_b = info.at("record_bytes").get<int64_t>();
+        const int64_t w1_b  = info.at("w1_bytes").get<int64_t>();
+        const int64_t w2_b  = info.at("w2_bytes").get<int64_t>();
+        const int64_t w1_w  = info.at("w1_words").get<int64_t>();
+        const int64_t w2_w  = info.at("w2_words").get<int64_t>();
+
+        meta_.set("lamq.layer." + lid + ".rate", rate_s);
+
+        const SrcTensor* cb_t = find(pre + ".lamq_codebook");
+        if (!cb_t || cb_t->rad_dtype != RAD_F16 || cb_t->numel() != 4096) {
+            RAD_ERR("lamq: missing f16 [4096] codebook %s.lamq_codebook", pre.c_str());
+            return RAD_E_FORMAT;
+        }
+        const uint16_t* cb_ptr = static_cast<const uint16_t*>(cb_t->data);
+
+        const void* base_ptr = nullptr;
+        int64_t file_sz = 0;
+        RAD_TRY(map_file(file, &base_ptr, &file_sz));
+        if (file_sz < n_exp * rec_b) {
+            RAD_ERR("lamq: %s truncated (%lld < %lld)", file.c_str(),
+                    (long long)file_sz, (long long)(n_exp * rec_b));
+            return RAD_E_FORMAT;
+        }
+        const uint8_t* base = static_cast<const uint8_t*>(base_ptr);
+        for (int64_t e = 0; e < n_exp; ++e) {
+            const uint8_t* rec = base + e * rec_b;
+            const std::string ep = pre + ".experts." + std::to_string(e);
+            {
+                SrcTensor w1;
+                w1.name = ep + ".w1.weight";
+                w1.rad_dtype = RAD_U8;
+                w1.shape = { hidden, latent };
+                w1.data = rec;
+                w1.bytes = w1_b;
+                w1.lamq_rate = rate;
+                w1.lamq_row_words = w1_w;
+                w1.lamq_blob_bytes = w1_b;
+                w1.lamq_codebook = cb_ptr;
+                index_[w1.name] = tensors_.size();
+                tensors_.push_back(std::move(w1));
+            }
+            {
+                SrcTensor w2;
+                w2.name = ep + ".w2.weight";
+                w2.rad_dtype = RAD_U8;
+                w2.shape = { latent, hidden };
+                w2.data = rec + w1_b;
+                w2.bytes = w2_b;
+                w2.lamq_rate = rate;
+                w2.lamq_row_words = w2_w;
+                w2.lamq_blob_bytes = w2_b;
+                w2.lamq_codebook = cb_ptr;
+                index_[w2.name] = tensors_.size();
+                tensors_.push_back(std::move(w2));
+            }
+            n_added += 2;
+        }
+    }
+    RAD_INFO("lamq: loaded %lld expert projections + tok_embeddings from %s",
+             (long long)n_added, path.c_str());
+    return RAD_OK;
+}
+
 void Checkpoint::retag_modelopt_blocks() {
     if (import_ != Import::ModelOpt || mo_blocks_.empty()) return;
     for (const auto& kv : mo_blocks_) {
@@ -3267,6 +3430,7 @@ void Checkpoint::detect_import() {
      * a quantization_config (its `quantization` block names the trainer's MXFP8 trunk numerics,
      * while the trunk is stored BF16: nemochonk-ref spec moe.md §6.2, radiance_map.md §3.3). */
     if (qm.empty()) {
+        if (meta_.has("lamq.format")) return;
         const char* packed = meta_.get("converted.PackMxfp4RoutedExperts");
         if (packed && std::strcmp(packed, "1") == 0) {
             const char* fq = meta_.get("moe.experts_fake_quant");
@@ -5578,6 +5742,13 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
                        ", which rad-convert imports with its zero points and rotation tables -- "
                        "serve the container it writes";
         }
+    } else if (p0.lamq_rate > 0) {
+        if (out->pieces.size() != 1) {
+            out->why = "LAMQ Row Trellis pieces cannot be joined";
+        } else {
+            out->trivial = true;
+            out->enc = rad_enc_plain(RAD_U8);
+        }
     } else if (p0.gptq_bits) {
         /* GPTQ-packed: one width and group throughout, joined only along rows (a column join
          * would put two pieces' groups in one scale block). */
@@ -6048,6 +6219,101 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
     if (w.paro)
         return refuse(RAD_E_UNSUPPORTED, "'" + w.name + "' is a ParoQuant weight, stored rotated; "
                                          "it is kept as it is and has no f32 view here");
+    if (w.pieces.size() == 1 && w.pieces[0]->lamq_rate > 0) {
+        const SrcTensor& st = *w.pieces[0];
+        const int rate = st.lamq_rate;
+        static constexpr int kS[6]  = { 0, 8, 9, 10, 11, 12 };
+        static constexpr int kD0[6] = { 0, 6, 7,  8,  9,  9 };
+        static constexpr int kD1[6] = { 0, 4, 5,  5,  6,  6 };
+        static constexpr int kD2[6] = { 0, 2, 3,  3,  3,  3 };
+        if (rate < 1 || rate > 5 || (w.cols != 768 && w.cols != 4096) || !st.lamq_codebook)
+            return refuse(RAD_E_FORMAT, "invalid LAMQ expert metadata");
+        const int S = kS[rate], D0 = kD0[rate], D1 = kD1[rate], D2 = kD2[rate];
+        const int64_t K = w.cols, periods = K / 4, total_bits = periods * S;
+        const int64_t rw = st.lamq_row_words;
+        const uint8_t* ptr = static_cast<const uint8_t*>(st.data);
+        const uint32_t* codes = reinterpret_cast<const uint32_t*>(ptr);
+        const uint16_t* scales = reinterpret_cast<const uint16_t*>(ptr + w.rows * rw * 4);
+        auto f16_to_f32 = [](uint16_t h) -> float {
+            const uint32_t sg = ((uint32_t)(h & 0x8000u)) << 16;
+            const uint32_t ex = (h >> 10) & 0x1Fu;
+            const uint32_t mn = h & 0x3FFu;
+            uint32_t u;
+            if (ex == 0) {
+                if (mn == 0) u = sg;
+                else {
+                    float v = (float)mn * (1.0f / 16777216.0f);
+                    return sg ? -v : v;
+                }
+            } else if (ex == 31) {
+                u = sg | 0x7F800000u | (mn << 13);
+            } else {
+                u = sg | ((ex + 112u) << 23) | (mn << 13);
+            }
+            float f;
+            std::memcpy(&f, &u, 4);
+            return f;
+        };
+        float lut[4096];
+        for (int i = 0; i < 4096; ++i) lut[i] = f16_to_f32(st.lamq_codebook[i]);
+        auto fwht = [](float* v, int n) {
+            for (int len = 1; len < n; len <<= 1)
+                for (int i = 0; i < n; i += (len << 1))
+                    for (int j = 0; j < len; ++j) {
+                        float a = v[i + j], b = v[i + j + len];
+                        v[i + j] = a + b;
+                        v[i + j + len] = a - b;
+                    }
+        };
+        const float inv_s = 1.0f / std::sqrt((float)K);
+        std::vector<float> row_buf((size_t)K);
+        std::vector<float> tmp_buf((size_t)K);
+        for (int64_t r = 0; r < nr; ++r) {
+            const int64_t rr = r0 + r;
+            const uint32_t* rc = codes + rr * rw;
+            const float sc = f16_to_f32(scales[rr]);
+            for (int64_t p = 0; p < periods; ++p) {
+                const int64_t base_bit = total_bits - S * p - S;
+                const int64_t word = base_bit >> 5;
+                const int shift = (int)(base_bit & 31);
+                const uint32_t w0 = rc[word];
+                const uint32_t w1 = (word + 1 < rw) ? rc[word + 1] : 0u;
+                const uint64_t win = (((uint64_t)w1 << 32) | (uint64_t)w0) >> shift;
+                row_buf[(size_t)(p * 4 + 3)] = lut[(uint32_t)(win) & 4095u] * sc;
+                row_buf[(size_t)(p * 4 + 2)] = lut[(uint32_t)(win >> D2) & 4095u] * sc;
+                row_buf[(size_t)(p * 4 + 1)] = lut[(uint32_t)(win >> D1) & 4095u] * sc;
+                row_buf[(size_t)(p * 4 + 0)] = lut[(uint32_t)(win >> D0) & 4095u] * sc;
+            }
+            float* dst = out + r * K;
+            if (K == 768) {
+                /* Inverse: (A^T @ Z @ B / sqrt(768)) * signs768; A=H_64 symmetric, B=Paley12 */
+                float col[64];
+                for (int p = 0; p < 12; ++p) {
+                    for (int h = 0; h < 64; ++h) col[h] = row_buf[(size_t)(h * 12 + p)];
+                    fwht(col, 64);
+                    for (int h = 0; h < 64; ++h) tmp_buf[(size_t)(h * 12 + p)] = col[h] * inv_s;
+                }
+                for (int h = 0; h < 64; ++h) {
+                    for (int po = 0; po < 12; ++po) {
+                        float acc = 0.0f;
+                        for (int pi = 0; pi < 12; ++pi)
+                            acc += tmp_buf[(size_t)(h * 12 + pi)] * (float)kLamqPaley12[pi][po];
+                        const int k = h * 12 + po;
+                        const float sg = ((kLamqSigns768[k >> 5] >> (k & 31)) & 1u) ? -1.0f : 1.0f;
+                        dst[k] = acc * sg;
+                    }
+                }
+            } else {
+                /* Inverse: (FWHT_4096(z) / 64) * signs4096 */
+                fwht(row_buf.data(), 4096);
+                for (int k = 0; k < 4096; ++k) {
+                    const float sg = ((kLamqSigns4096[k >> 5] >> (k & 31)) & 1u) ? -1.0f : 1.0f;
+                    dst[k] = row_buf[(size_t)k] * inv_s * sg;
+                }
+            }
+        }
+        return RAD_OK;
+    }
     if (!w.derived.empty()) {
         std::memcpy(out, w.derived.data() + r0 * w.cols, (size_t)(nr * w.cols) * sizeof(float));
         return RAD_OK;
