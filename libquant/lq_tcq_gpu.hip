@@ -60,6 +60,7 @@ struct TcqArgs {
     const float*   rt;      /* [nl] tcq_rb's ratio, or null */
     uint8_t*       back;    /* per run, [rows, Q] each group's cheapest predecessor */
     int64_t        K, nl, b0, b1;
+    int64_t        col_step; /* >0: 2D parallel blocks along blockIdx.y (uncalibrated !u && !dynamic) */
     int            T;
     bool           fused;   /* tcq_rb's rounding of the exact product (a computed code) */
 };
@@ -138,7 +139,13 @@ __attribute__((amdgpu_waves_per_eu(WPE))) tcq_block(TcqArgs a) {
 
     const int64_t n0 = (int64_t)blockIdx.x * a.T;
     const int n = (int)(a.nl - n0 < a.T ? a.nl - n0 : a.T);
-    uint8_t* back = a.back + (size_t)blockIdx.x * (size_t)a.T * (size_t)Q;
+    const int64_t bi_y = a.col_step > 0 ? (int64_t)blockIdx.y : 0;
+    const int64_t c0 = a.col_step > 0 ? bi_y * a.col_step : a.b0;
+    const int64_t c1 = a.col_step > 0 ? (c0 + a.col_step < K ? c0 + a.col_step : K) : a.b1;
+    const float* s_blk = a.s + (a.col_step > 0 ? bi_y * a.nl : 0);
+    const float* rt_blk = HR ? (a.rt + (a.col_step > 0 ? bi_y * a.nl : 0)) : nullptr;
+    const size_t wg_id = (size_t)bi_y * (size_t)gridDim.x + (size_t)blockIdx.x;
+    uint8_t* back = a.back + wg_id * (size_t)a.T * (size_t)Q;
     constexpr int c = (L + KB - 1) / KB;
     const int h = 8 * c < n / 2 ? 8 * c : n / 2;
     /* The thread's state e: group gj + (e / BT) * G, predecessor hj * BT + e % BT. */
@@ -227,11 +234,11 @@ __attribute__((amdgpu_waves_per_eu(WPE))) tcq_block(TcqArgs a) {
         return q + (int)back[(size_t)r * Q + q] * Q;
     };
 
-    for (int64_t i = a.b0; i < a.b1; ++i) {
+    for (int64_t i = c0; i < c1; ++i) {
         for (int r = j; r < n; r += TH) {
             xs[r] = a.w[(n0 + r) * K + i];
-            ss[r] = a.s[n0 + r];
-            if (HR) rs[r] = a.rt[n0 + r];
+            ss[r] = s_blk[n0 + r];
+            if (HR) rs[r] = rt_blk[n0 + r];
         }
         __syncthreads();
 
@@ -387,28 +394,42 @@ std::string hip_fail(const char* what, hipError_t e) {
         if (e_ != hipSuccess) { *why = hip_fail(#x, e_); return RAD_E_DEVICE; }                   \
     } while (0)
 
-/* A device allocation freed with its scope. */
+/* A device allocation freed with its scope (or reused via reserve()). */
 template <typename T>
 struct DevBuf {
     T* p = nullptr;
+    size_t cap = 0;
     DevBuf() = default;
     DevBuf(const DevBuf&) = delete;
     DevBuf& operator=(const DevBuf&) = delete;
     ~DevBuf() { if (p) (void)hipFree(p); }
-    hipError_t alloc(size_t n) { return hipMalloc((void**)&p, n * sizeof(T) + (n ? 0 : 1)); }
+    hipError_t alloc(size_t n) {
+        const size_t bytes = n * sizeof(T) + (n ? 0 : 1);
+        if (p && cap >= bytes) return hipSuccess;
+        if (p) { (void)hipFree(p); p = nullptr; cap = 0; }
+        const hipError_t e = hipMalloc((void**)&p, bytes);
+        if (e == hipSuccess) cap = bytes;
+        return e;
+    }
 };
 
-/* Page-locked host memory freed with its scope. Every copy goes through it: the runtime's own
- * staging for pageable memory gave wrong bytes under copies from several threads to two cards at
- * once (two weights each split over both). */
+/* Page-locked host memory freed with its scope (or reused via reserve()). */
 template <typename T>
 struct HostBuf {
     T* p = nullptr;
+    size_t cap = 0;
     HostBuf() = default;
     HostBuf(const HostBuf&) = delete;
     HostBuf& operator=(const HostBuf&) = delete;
     ~HostBuf() { if (p) (void)hipHostFree(p); }
-    hipError_t alloc(size_t n) { return hipHostMalloc((void**)&p, n * sizeof(T) + (n ? 0 : 1)); }
+    hipError_t alloc(size_t n) {
+        const size_t bytes = n * sizeof(T) + (n ? 0 : 1);
+        if (p && cap >= bytes) return hipSuccess;
+        if (p) { (void)hipHostFree(p); p = nullptr; cap = 0; }
+        const hipError_t e = hipHostMalloc((void**)&p, bytes);
+        if (e == hipSuccess) cap = bytes;
+        return e;
+    }
 };
 
 /* `bytes` from host `src` to device `dst` (or back with `down`) through `bounce`, kBounce bytes of
@@ -447,6 +468,46 @@ struct Streams {
     }
 };
 
+/* Reusable per-device workspace pool: avoids hipMalloc/hipHostMalloc/hipStreamCreate churn
+ * across tens of thousands of MoE experts. Intentionally leaked at process exit so static
+ * destructors never race HIP runtime teardown. */
+struct TcqWs {
+    int dev = -1;
+    DevBuf<float> dw, derr, du, dlut, ds, drt;
+    DevBuf<int32_t> dcodes;
+    DevBuf<uint8_t> dback;
+    HostBuf<uint8_t> bounce;
+    HostBuf<float> hs, hrt, hblk;
+    Streams st;
+    bool streams_ready = false;
+};
+
+struct WsCheckout {
+    TcqWs* ws = nullptr;
+    static std::mutex& mu() { static std::mutex m; return m; }
+    static std::vector<TcqWs*>& pool() { static auto* v = new std::vector<TcqWs*>(); return *v; }
+    explicit WsCheckout(int dev) {
+        std::lock_guard<std::mutex> lk(mu());
+        auto& v = pool();
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (v[i]->dev == dev) {
+                ws = v[i];
+                v.erase(v.begin() + (ptrdiff_t)i);
+                return;
+            }
+        }
+        ws = new TcqWs();
+        ws->dev = dev;
+    }
+    ~WsCheckout() {
+        if (!ws) return;
+        std::lock_guard<std::mutex> lk(mu());
+        pool().push_back(ws);
+    }
+    WsCheckout(const WsCheckout&) = delete;
+    WsCheckout& operator=(const WsCheckout&) = delete;
+};
+
 /* Rows [ra, rb) of the weight on card `dev`: ra and rb are multiples of tcq_rows (rb may be N). */
 int run_rows(const Grid& g, const Form& f, float* w, int32_t* codes, Scales& scales, int64_t ra,
              int64_t rb, int64_t K, const float* u, bool dynamic, int dev, std::string* why) {
@@ -462,31 +523,33 @@ int run_rows(const Grid& g, const Form& f, float* w, int32_t* codes, Scales& sca
     }
     const int64_t nl = rb - ra, runs = (nl + T - 1) / T, nb = (K + 127) / 128;
     const size_t lds = (size_t)(f.nb * Q + 5 * T + 64) * sizeof(float);
+    const size_t back_1d = (size_t)runs * (size_t)T * (size_t)Q;
+    const size_t back_2d = back_1d * (size_t)nb;
+    const bool par_2d = !u && !dynamic && nb > 1 && back_2d <= (512ULL << 20);
 
-    DevBuf<float> dw, derr, du, dlut, ds, drt;
-    DevBuf<int32_t> dcodes;
-    DevBuf<uint8_t> dback;
+    WsCheckout chk(dev);
+    TcqWs& ws = *chk.ws;
+    auto& dw = ws.dw; auto& derr = ws.derr; auto& du = ws.du; auto& dlut = ws.dlut;
+    auto& ds = ws.ds; auto& drt = ws.drt; auto& dcodes = ws.dcodes; auto& dback = ws.dback;
+    auto& bounce = ws.bounce; auto& hs = ws.hs; auto& hrt = ws.hrt; auto& hblk = ws.hblk;
+    auto& st = ws.st;
+
     LQ_HIP(dw.alloc((size_t)(nl * K)));
     LQ_HIP(dcodes.alloc((size_t)(nl * K)));
     LQ_HIP(dlut.alloc(g.tcq_lut.size()));
     LQ_HIP(ds.alloc((size_t)(nl * nb)));
     if (g.tcq_rb) LQ_HIP(drt.alloc((size_t)(nl * nb)));
-    LQ_HIP(dback.alloc((size_t)runs * (size_t)T * (size_t)Q));
+    LQ_HIP(dback.alloc(par_2d ? back_2d : back_1d));
     if (u) {
         LQ_HIP(derr.alloc((size_t)(2 * nl * 128)));
         LQ_HIP(du.alloc((size_t)(K * K)));
     }
-    /* Declare HostBufs BEFORE Streams so ~Streams() synchronizes s0/s1 before ~HostBuf() frees
-     * pinned memory on any early HIP error return. */
-    HostBuf<uint8_t> bounce;
-    HostBuf<float> hs, hrt, hblk;
     LQ_HIP(bounce.alloc(kBounce));
     LQ_HIP(hs.alloc((size_t)(nl * nb)));
     if (g.tcq_rb) LQ_HIP(hrt.alloc((size_t)(nl * nb)));
     if (dynamic) LQ_HIP(hblk.alloc((size_t)nl * 128));
 
-    Streams st;
-    {
+    if (!ws.streams_ready) {
         std::lock_guard<std::mutex> hlk(hip_submit_mu());
         LQ_HIP(hipSetDevice(dev));
         LQ_HIP(hipStreamCreateWithFlags(&st.s0, hipStreamNonBlocking));
@@ -494,6 +557,7 @@ int run_rows(const Grid& g, const Form& f, float* w, int32_t* codes, Scales& sca
         LQ_HIP(hipEventCreateWithFlags(&st.next, hipEventDisableTiming));
         LQ_HIP(hipEventCreateWithFlags(&st.down, hipEventDisableTiming));
         LQ_HIP(hipEventCreateWithFlags(&st.rest, hipEventDisableTiming));
+        ws.streams_ready = true;
     }
     LQ_HIP(bounce_copy(dw.p, w + ra * K, (size_t)(nl * K) * sizeof(float), false, bounce.p, st.s0));
     LQ_HIP(bounce_copy(dlut.p, g.tcq_lut.data(), g.tcq_lut.size() * sizeof(float), false,
@@ -502,6 +566,53 @@ int run_rows(const Grid& g, const Form& f, float* w, int32_t* codes, Scales& sca
         LQ_HIP(bounce_copy(du.p, u, (size_t)(K * K) * sizeof(float), false, bounce.p, st.s0));
 
     std::vector<float> dummy(g.tcq_rb ? 0 : (size_t)T);
+    if (par_2d) {
+        for (int64_t bi = 0; bi < nb; ++bi) {
+            const int64_t b0 = bi * 128;
+            float* hsb = hs.p + bi * nl;
+            float* hrb = g.tcq_rb ? hrt.p + bi * nl : nullptr;
+            for (int64_t r = ra; r < rb; r += T) {
+                const int64_t n = std::min(rb, r + T) - r;
+                gptq_tcq_col_scales(g, scales, r, n, b0, hsb + (r - ra),
+                                    hrb ? hrb + (r - ra) : dummy.data());
+            }
+        }
+        {
+            std::lock_guard<std::mutex> hlk(hip_submit_mu());
+            LQ_HIP(hipSetDevice(dev));
+            LQ_HIP(hipMemcpyAsync(ds.p, hs.p, (size_t)(nl * nb) * sizeof(float),
+                                  hipMemcpyHostToDevice, st.s0));
+            if (g.tcq_rb)
+                LQ_HIP(hipMemcpyAsync(drt.p, hrt.p, (size_t)(nl * nb) * sizeof(float),
+                                      hipMemcpyHostToDevice, st.s0));
+            TcqArgs a{};
+            a.w = dw.p;
+            a.codes = dcodes.p;
+            a.err = nullptr;
+            a.u = nullptr;
+            a.lut = dlut.p;
+            a.s = ds.p;
+            a.rt = g.tcq_rb ? drt.p : nullptr;
+            a.back = dback.p;
+            a.K = K;
+            a.nl = nl;
+            a.b0 = 0;
+            a.b1 = K;
+            a.col_step = 128;
+            a.T = T;
+            a.fused = g.tcq_mad;
+            void* args[] = { &a };
+            LQ_HIP(hipLaunchKernel((const void*)(g.tcq_rb ? f.rb : f.plain),
+                                   dim3((unsigned)runs, (unsigned)nb),
+                                   dim3((unsigned)TH), args, lds, st.s0));
+        }
+        LQ_HIP(hipStreamSynchronize(st.s0));
+        LQ_HIP(bounce_copy(w + ra * K, dw.p, (size_t)(nl * K) * sizeof(float), true, bounce.p, st.s0));
+        LQ_HIP(bounce_copy(codes + ra * K, dcodes.p, (size_t)(nl * K) * sizeof(int32_t), true,
+                           bounce.p, st.s0));
+        return RAD_OK;
+    }
+
     int64_t down_c0 = 0, down_c1 = 0;   /* the columns the last block's download holds */
     bool rest_pending = false;
     for (int64_t bi = 0; bi < nb; ++bi) {
@@ -546,6 +657,7 @@ int run_rows(const Grid& g, const Form& f, float* w, int32_t* codes, Scales& sca
             a.nl = nl;
             a.b0 = b0;
             a.b1 = b1;
+            a.col_step = 0;
             a.T = T;
             a.fused = g.tcq_mad;
             void* args[] = { &a };
