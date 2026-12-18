@@ -1,0 +1,34 @@
+# Option B: NemoChonk-Nano-95B-A7B-Preview with IQ8R trunk + i8 lm_head + native IQR-V4
+# computed-trellis (TrellisMad) routed experts matching LAMQ per-layer bit budget (~33 GiB total):
+#   - early/mid layers (5,7,9,12,14,16,18,21,23,25,27,30,34,39 + MTP 72): u2 tcq=15 (~2.0 bpw)
+#   - deep layers (32,36,41,43,45,48,50,52,54,57,59,61,64,66):             u3 tcq=16 (~3.0 bpw)
+
+blk.*.gdp_in.weight                 rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.gdp_out.weight                rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_qkv.weight               rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_idx_wq_b.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_up.weight                 rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down.weight               rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_latent_in.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_up_shexp.weight           rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+output.weight                       rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+# Deep MoE layers -> 3-bit IQR-V4 computed trellis (TrellisMad)
+blk.32.ffn_*_exps.*.weight          gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+blk.36.ffn_*_exps.*.weight          gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+blk.41.ffn_*_exps.*.weight          gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+blk.43.ffn_*_exps.*.weight          gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+blk.45.ffn_*_exps.*.weight          gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+blk.48.ffn_*_exps.*.weight          gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+blk.50.ffn_*_exps.*.weight          gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+blk.52.ffn_*_exps.*.weight          gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+blk.54.ffn_*_exps.*.weight          gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+blk.57.ffn_*_exps.*.weight          gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+blk.59.ffn_*_exps.*.weight          gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+blk.61.ffn_*_exps.*.weight          gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+blk.64.ffn_*_exps.*.weight          gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+blk.66.ffn_*_exps.*.weight          gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+
+# Earlier MoE layers + MTP draft head (mtp.blk.72.*) -> 2-bit IQR-V4 computed trellis (TrellisMad)
+*ffn_*_exps.*.weight                gptq codes=u2 tcq=15 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.04

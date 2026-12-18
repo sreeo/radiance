@@ -370,6 +370,7 @@ struct Model {
     NemoChonkMoe::Config moe_cfg{};
     NemoChonkMoe::Wire   moe_wire{};
     NemoChonkFfnShape    moe_shape{};
+    std::unordered_map<int, std::string> lamq_rates;
     /* An int8 trunk (i8 codes, a scale per 128 or IQ8R's 256 of K), from the first dense FFN's w2;
      * a bf16 trunk sets Geom::w_bf16 instead. */
     bool    trunk_i8 = false;
@@ -537,6 +538,7 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     /* The head sums routed + shared itself (one stream, no wide write to do it). */
     NemoChonkMoe::Config mc = m.moe_cfg;
     mc.combine = true;
+    if (mc.probed_layer != l) { mc.probed_layer = -1; mc.probed_count = 0; }
     RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.moe_shape, mc, m.moe_wire,
                                    Ml5Mtp::kPre));
     RAD_ARCH_TRY(m.mtp.declare_head(b));
@@ -593,6 +595,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.layers.resize(s.blocks.size());
     for (size_t k = 0; k < s.blocks.size(); ++k) m.layers[k].bl = s.blocks[k];
     RAD_ARCH_TRY(probe_trunk(b, m));
+    /* Read optional LAMQ per-layer rate metadata, and probe the first MoE layer's expert format
+     * BEFORE buffers() so declare_wire allocates the right scratch (LAMQ f32 / IQR-V4 i8 / MXFP4). */
+    m.moe_cfg.lamq_mx_act = rad_meta_geti(meta, "lamq.mx_activations", 1) != 0;
+    for (const Layer& lay : m.layers) {
+        if (lay.bl.ffn != 'E') continue;
+        const int j = lay.bl.ffn_at;
+        const char* r = rad_meta_gets(meta, nm.f("lamq.layer.%d.rate", j), "");
+        if (r && *r) m.lamq_rates[j] = r;
+    }
+    if (const char* mr = rad_meta_gets(meta, nm.f("lamq.layer.%d.rate", (int)s.n_sub), ""); mr && *mr)
+        m.lamq_rates[(int)s.n_sub] = mr;
+    m.moe_cfg.lamq_rates = &m.lamq_rates;
+    if (s.n_moe) {
+        for (const Layer& lay : m.layers) {
+            if (lay.bl.ffn != 'E') continue;
+            const int j = lay.bl.ffn_at;
+            RAD_ARCH_TRY(NemoChonkMoe::probe_format(b, nm, g, j, m.moe_shape,
+                                                    nm.ckpt("layers.%d", j), &m.moe_cfg));
+            break;
+        }
+    } else if (m.want_mtp) {
+        m.mtp.scope(ctx->scope);
+        RAD_ARCH_TRY(NemoChonkMoe::probe_format(b, m.mtp.nm, g, (int)s.n_sub, m.moe_shape,
+                                                Ml5Mtp::kPre, &m.moe_cfg));
+    }
     /* A container converted before the head was declared (or with --max-spec 0) has none of its
      * tensors. Only a serve reads a container (rad-convert reads the checkpoint, which has them),
      * so this is a speculative serve: refused by name rather than left to the missing weight.
@@ -716,9 +743,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.want_mtp) RAD_ARCH_TRY(declare_mtp(b, m, ctx));
     rad_note(b,
              "NemoChonk-Nano (mistrallarge5): TP%d, %zu blocks over %lld sublayers: %d GDP, %d "
-             "sparse attention, %d dense FFN, %d shortcut MoE; a %lld-stream wide residual; %s trunk; "
+             "sparse attention, %d dense FFN, %d shortcut MoE (%s experts); a %lld-stream wide residual; %s trunk; "
              "MTP draft head %s; Pixtral tower %s",
              world, s.blocks.size(), (long long)s.n_sub, s.n_gdp, s.n_sdsa, s.n_dense, s.n_moe,
+             m.moe_cfg.expert_lamq ? "LAMQ Row-Trellis" : (m.moe_cfg.expert_iqr ? "IQR-V4" : "MXFP4"),
              (long long)s.wr.streams, g.w_bf16 ? "bf16" : "int8",
              m.have_mtp ? "enabled" : "disabled", m.vision.on ? "on" : "off");
     return RAD_OK;
